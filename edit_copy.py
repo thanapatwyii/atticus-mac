@@ -142,7 +142,7 @@ def execute(config, payload):
         raise EditError("Main changed since the page was loaded. Sync the checkout and try again.")
     branch = "atticus-copy/" + uuid4().hex[:10]
     with tempfile.TemporaryDirectory(prefix="atticus-copy-") as temp:
-        work = Path(temp) / "edit"
+        work = Path(temp).resolve() / "edit"
         run(project, "git", "worktree", "add", "--quiet", "--detach", str(work), base)
         try:
             target = work / source

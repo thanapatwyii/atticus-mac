@@ -8375,9 +8375,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
                               String(format: "$%.2f", askUSD), String(format: "$%.2f", agentUSD))
     }
     @objc func editCopy() {
+        NSApp.activate(ignoringOtherApps: true)
         app.show()
         app.pinned = true
-        app.panel.makeKey()
+        app.panel.makeKeyAndOrderFront(nil)
         app.panel.makeFirstResponder(app.web)
         app.js("editComposer")
     }

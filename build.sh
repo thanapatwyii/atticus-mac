@@ -22,7 +22,7 @@ swiftc -O -target "$(uname -m)-apple-macos26.0" Atticus.swift -o "$STAGE/Atticus
 FAILURE=64   # package
 APP="$STAGE/Atticus.app"   # stage resources and signing before replacing the installed app
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/ui"
-cp atticus.py "$APP/Contents/Resources/"
+cp atticus.py edit_copy.py "$APP/Contents/Resources/"
 cp ui/*.html ui/*.js ui/*.css "$APP/Contents/Resources/ui/"
 cp ui/AppIcon.icns "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<P
@@ -46,6 +46,26 @@ cat > "$APP/Contents/Info.plist" <<P
 </dict></plist>
 P
 mv "$STAGE/Atticus" "$APP/Contents/MacOS/Atticus"
+# The fork build runs alongside upstream and keeps its own macOS permission identity.
+if [ "${ATTICUS_EDIT_BUILD:-}" = "1" ]; then
+  /usr/libexec/PlistBuddy -c 'Set :CFBundleName Atticus Edit' "$APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier com.atticus.app.editor' "$APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c 'Delete :AtticusSource' "$APP/Contents/Info.plist"
+  FAILURE=62
+  codesign --force --sign - "$APP"
+  codesign --verify --strict "$APP"
+  FAILURE=63
+  DEST=~/Applications/Atticus\ Edit.app
+  mkdir -p "$(dirname "$DEST")"
+  [ ! -e "$DEST" ] || mv "$DEST" "$STAGE/previous-edit.app"
+  if ! mv "$APP" "$DEST"; then
+    [ ! -e "$STAGE/previous-edit.app" ] || mv "$STAGE/previous-edit.app" "$DEST"
+    exit 1
+  fi
+  echo "Installed Atticus Edit at $DEST"
+  exit 0
+fi
+
 # With a code-signing identity named "Atticus Local Signing" in the keychain, macOS keeps permissions across
 # rebuilds and auto-updates; ad hoc signing would ask for every permission again after each one. So make it once.
 # codesign may use a key without a password prompt only if the key's partition list has "apple:", and setting that needs

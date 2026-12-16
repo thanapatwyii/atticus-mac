@@ -154,20 +154,33 @@ def execute(config, payload):
             run(work, "git", "commit", "--quiet", "-m", "Clarify interface copy")
             head = run(work, "git", "rev-parse", "HEAD")
             run(work, "git", "push", "origin", f"HEAD:refs/heads/{branch}")
-            pr = run(work, "gh", "pr", "create", "--repo", repo, "--base", "main", "--head", branch,
-                     "--title", "Clarify interface copy", "--body", "Updates one visible label. Checked the patch and the running page's original label before applying.")
+            pulls = f"repos/{repo}/pulls"
             try:
-                run(work, "gh", "pr", "merge", pr, "--repo", repo, "--squash", "--match-head-commit", head)
+                pr = json.loads(run(work, "gh", "api", "--method", "POST", pulls, "-f", "base=main",
+                                    "-f", f"head={branch}", "-f", "title=Clarify interface copy",
+                                    "-f", "body=Updates one visible label. Checked the patch and the running page before applying."))
+            except (EditError, OSError, subprocess.SubprocessError) as error:
+                # A response can be lost after creation. Recover the exact branch's existing PR.
+                match = json.loads(run(work, "gh", "api", "--method", "GET", pulls,
+                                       "-f", f"head={repo.split('/')[0]}:{branch}", "-f", "state=open"))
+                if len(match) != 1:
+                    raise EditError(f"{error} (prepared branch {branch})") from error
+                pr = match[0]
+            try:
+                merged = json.loads(run(work, "gh", "api", "--method", "PUT", f"{pulls}/{pr['number']}/merge",
+                                        "-f", f"sha={head}", "-f", "merge_method=squash"))
+                if not merged.get("merged"):
+                    raise EditError(merged.get("message", "GitHub has not merged the copy edit."))
                 if run(project, "git", "status", "--porcelain"):
                     raise EditError("The linked checkout has new local changes.")
                 run(project, "git", "pull", "--ff-only", "origin", "main")
                 if not visible_copy(page, old, new):
                     raise EditError("The running page did not return the updated label.")
             except (EditError, OSError, subprocess.SubprocessError) as error:
-                return {**result, "state": "failed", "pr": pr, "error": str(error)}
+                return {**result, "state": "failed", "pr": pr["html_url"], "error": str(error)}
         finally:
             run(project, "git", "worktree", "remove", "--force", str(work))
-    return {**result, "state": "applied", "pr": pr}
+    return {**result, "state": "applied", "pr": pr["html_url"]}
 
 
 def main():

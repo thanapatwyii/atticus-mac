@@ -1,6 +1,6 @@
 # Linked copy edits on macOS
 
-Build the fork alongside Atticus with `ATTICUS_EDIT_BUILD=1 ./build.sh`, then open **Atticus Edit.app** from your user Applications folder. It has its own app identity and is rebuilt from your checkout.
+Build the fork alongside Atticus with `ATTICUS_EDIT_BUILD=1 ./build.sh`, then open **Atticus Edit.app** from your user Applications folder. It has its own app identity and is rebuilt from your checkout. Quit the upstream app before using the fork to avoid sharing hotkeys and preferences.
 
 Link one local web project in `~/.config/atticus/edit-project.json`:
 

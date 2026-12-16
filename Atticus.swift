@@ -8180,7 +8180,13 @@ final class Delegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        UserDefaults.standard.bool(forKey: "onboarded") ? settings.open() : onboarding.open()
+        if !UserDefaults.standard.bool(forKey: "onboarded") {
+            onboarding.open()
+        } else if Bundle.main.bundleIdentifier == "com.atticus.app.editor" {
+            bar.editCopy()
+        } else {
+            settings.open()
+        }
         return false
     }
 }

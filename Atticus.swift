@@ -4802,6 +4802,7 @@ final class App: NSObject, WKScriptMessageHandler {
             "path":points.map { [Double($0.x),Double($0.y)] },
             "element":pointElement(CGPoint(x:region.midX,y:region.midY))
         ]
+        if let bundle = Hands.userApp(at: CGPoint(x: region.midX, y: region.midY))?.bundleIdentifier { context["sourceBundle"] = bundle }
         if !mark.isEmpty { context["mark"] = String(mark.prefix(1000)) }
         if captured { context["image"] = path }
         if context["image"] == nil && mark.isEmpty && (context["element"] as? String)?.isEmpty != false {
@@ -5104,6 +5105,23 @@ final class App: NSObject, WKScriptMessageHandler {
                     if action == "off" { Atticus.settings.apply("modelSuggestions", false); Atticus.settings.push() }
                     if retry { shush(); speechMuted = false; speechSentences = SpeechSentences(); spokenSoFar = ""; busy = true; upgradeKeep = id; js("upgradeStarted", id) }
                 }
+            }
+            if let edit = b["copyEdit"] as? [String: String], let text = edit["text"], let mode = edit["mode"],
+               ["apply", "preview"].contains(mode) {
+                guard !trackerEdits.running else { js("notice", "A copy edit is already running."); return }
+                let started = ProcessInfo.processInfo.systemUptime
+                let capture = pointContext?["image"] as? String
+                var words: [String] = []
+                if let capture {
+                    let request = VNRecognizeTextRequest()
+                    request.recognitionLevel = .fast
+                    try? VNImageRequestHandler(url: URL(fileURLWithPath: capture)).perform([request])
+                    words = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                }
+                trackerEdits.start(text, mode: mode, words: words, bundle: pointContext?["sourceBundle"] as? String ?? "", started: started)
+                js("editAccepted")
+                close(clear: false)
+                return
             }
             if let t = b["send"] as? String { typed(t, keep: true) }
             if b["point"] != nil { drawing.inputMode ? finishPointing() : startPointing() }
@@ -8042,9 +8060,13 @@ var leader: NSPanel?
 // Restart Atticus (Screen Recording only takes effect in a new process); works under launchd or when opened by hand.
 func relaunchSoon() {
     let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
-    p.arguments = ProcessInfo.processInfo.environment["ATTICUS_DIR"] != nil ? ["-c", "sleep 1; exec \"$0\" -onboarded YES", CommandLine.arguments[0]] :
+    if Bundle.main.bundleIdentifier == "com.atticus.app.editor" {
+        p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
+    } else {
+        p.arguments = ProcessInfo.processInfo.environment["ATTICUS_DIR"] != nil ? ["-c", "sleep 1; exec \"$0\" -onboarded YES", CommandLine.arguments[0]] :
                   ["-c", "sleep 1; launchctl bootout gui/\(getuid())/com.atticus.app >/dev/null 2>&1; sleep 1; launchctl bootstrap gui/\(getuid()) \"$1\" 2>/dev/null || open \"$0\"",
                    Bundle.main.bundlePath, NSHomeDirectory() + "/Library/LaunchAgents/com.atticus.app.plist"]
+    }
     try? p.run()
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.terminate(nil) }
 }
@@ -8158,10 +8180,101 @@ final class Delegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        UserDefaults.standard.bool(forKey: "onboarded") ? settings.open() : onboarding.open()
+        if !UserDefaults.standard.bool(forKey: "onboarded") {
+            onboarding.open()
+        } else if Bundle.main.bundleIdentifier == "com.atticus.app.editor" {
+            bar.editCopy()
+        } else {
+            settings.open()
+        }
         return false
     }
 }
+
+// Copy edits have their own local worker and never enter the Ask thread.
+final class TrackerEdits {
+    private let key = "lastProjectCopyEdit"
+    var running = false
+    var last: [String: Any] { UserDefaults.standard.dictionary(forKey: key) ?? [:] }
+    var state: String { running ? "running" : last["state"] as? String ?? "" }
+    var title: String {
+        switch state {
+        case "running": return "Copy edit · Working"
+        case "preview": return "Copy edit · Preview ready"
+        case "applied": return "Copy edit · Applied"
+        case "failed": return "Copy edit · Needs attention"
+        default: return "Copy edits"
+        }
+    }
+
+    func start(_ text: String, mode: String, words: [String] = [], bundle: String = "", revision: String? = nil,
+               started: Double = ProcessInfo.processInfo.systemUptime) {
+        var payload: [String: Any] = ["text": text, "action": mode, "marks": words, "bundle": bundle]
+        if let revision { payload["revision"] = revision }
+        guard !running, let request = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        running = true
+        bar.paint()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let worker = Process(), input = Pipe(), output = Pipe()
+            worker.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            worker.arguments = ["python3", dir + "/edit_copy.py"]
+            var environment = ProcessInfo.processInfo.environment
+            environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (environment["PATH"] ?? "")
+            worker.environment = environment
+            worker.standardInput = input; worker.standardOutput = output
+            worker.standardError = FileHandle.nullDevice
+            var result: [String: Any] = ["state": "failed", "error": "The copy worker could not run. Check Python and the project link."]
+            do {
+                try worker.run()
+                try input.fileHandleForWriting.write(contentsOf: request)
+                try input.fileHandleForWriting.close()
+                let response = output.fileHandleForReading.readDataToEndOfFile()
+                worker.waitUntilExit()
+                if let parsed = try JSONSerialization.jsonObject(with: response) as? [String: Any] { result = parsed }
+            } catch {
+                try? input.fileHandleForWriting.close()
+            }
+            DispatchQueue.main.async {
+                var recorded = result
+                recorded["seconds"] = ProcessInfo.processInfo.systemUptime - started
+                UserDefaults.standard.set(recorded, forKey: self.key)
+                self.running = false
+                bar.paint()
+                if mode == "preview", self.state == "preview" { self.details() }
+            }
+        }
+    }
+
+    func details() {
+        guard !running, !last.isEmpty else { return }
+        let job = last
+        let alert = NSAlert()
+        alert.messageText = title
+        let old = job["old"] as? String, new = job["new"] as? String
+        var lines: [String] = []
+        if let old, let new { lines = ["Before  " + old, "After  " + new] }
+        if let error = job["error"] as? String { lines.append(error) }
+        if let seconds = job["seconds"] as? Double { lines.append(String(format: "%.2f seconds", seconds)) }
+        alert.informativeText = lines.joined(separator: "\n")
+        if state == "preview" {
+            alert.addButton(withTitle: "Apply")
+            alert.addButton(withTitle: "Close")
+        } else {
+            alert.addButton(withTitle: "Close")
+            if job["pr"] != nil { alert.addButton(withTitle: "Open pull request") }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let result = alert.runModal()
+        if state == "preview", result == .alertFirstButtonReturn, let old, let new {
+            start("Change “" + old + "” to “" + new + "”", mode: "apply", revision: job["revision"] as? String)
+        } else if state != "preview", result == .alertSecondButtonReturn,
+                  let link = job["pr"] as? String, let url = URL(string: link), url.scheme == "https", url.host == "github.com" {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+let trackerEdits = TrackerEdits()
 
 // The menu bar icon: quick actions, today's usage.
 final class MenuBar: NSObject, NSMenuDelegate {
@@ -8173,7 +8286,20 @@ final class MenuBar: NSObject, NSMenuDelegate {
         item.isVisible = Prefs.bool("menuIcon")
         paint()
     }
-    func paint() { item.button?.appearsDisabled = Prefs.bool("paused"); item.button?.title = meeting.running ? " ·" : ""; item.length = meeting.running ? 38 : NSStatusItem.squareLength }
+    func paint() {
+        item.button?.appearsDisabled = Prefs.bool("paused")
+        let symbol: String
+        switch trackerEdits.state {
+        case "running": symbol = "pencil.circle"
+        case "preview": symbol = "eye.circle"
+        case "applied": symbol = "checkmark.circle"
+        case "failed": symbol = "exclamationmark.circle"
+        default: symbol = "waveform"
+        }
+        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: trackerEdits.state.isEmpty ? "Atticus" : trackerEdits.title)
+        item.button?.title = meeting.running ? " ·" : ""
+        item.length = meeting.running ? 38 : NSStatusItem.squareLength
+    }
     static let translations: [String: [String: String]] = {
         guard let source = try? String(contentsOfFile: dir + "/ui/i18n.js", encoding: .utf8),
               let begin = source.range(of: "  const maps = "), let end = source.range(of: ";\n  let language", range: begin.upperBound..<source.endIndex),
@@ -8196,6 +8322,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
         u.isEnabled = false; m.addItem(u)
         m.addItem(.separator())
         add(m, "Ask Atticus", #selector(ask), "", "waveform")
+        let edit = add(m, "Edit copy…", #selector(editCopy), "e", "pencil")
+        edit.keyEquivalentModifierMask = [.control, .option, .command]
+        if !trackerEdits.state.isEmpty {
+            let status = add(m, trackerEdits.title, #selector(copyDetails), "", "list.bullet.rectangle")
+            if trackerEdits.running { status.isEnabled = false }
+        }
         add(m, agentsUI.count > 0 ? Self.localized("Agents · %@ running…", String(agentsUI.count)) : "Agents…", #selector(openAgents), "", "person.2")
         if agentsUI.hasLive || agentsUI.lingering { add(m, Prefs.bool("agentsHidden") ? "Show Agent Shelf" : "Hide Agent Shelf", #selector(hideAgents), "", Prefs.bool("agentsHidden") ? "eye" : "eye.slash") }
         add(m, "Dictation History…", #selector(dictationHistory), "", "clock.arrow.circlepath")
@@ -8242,8 +8374,17 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return Self.localized("Today: %@ · asks %@ · agents %@", lower + String(format: "$%.2f", askUSD + agentUSD),
                               String(format: "$%.2f", askUSD), String(format: "$%.2f", agentUSD))
     }
+    @objc func editCopy() {
+        NSApp.activate(ignoringOtherApps: true)
+        app.show()
+        app.pinned = true
+        app.panel.makeKeyAndOrderFront(nil)
+        app.panel.makeFirstResponder(app.web)
+        app.js("editComposer")
+    }
+    @objc func copyDetails() { trackerEdits.details() }
     @objc func toggleMeeting() { meeting.running ? meeting.stop() : meeting.open() }
-    @objc func ask() { if meeting.running { return meeting.focus() }; app.clickTalk = true; app.start(); if !app.engine.isRunning { app.clickTalk = false } }   // the same box as the shortcut, like its mic button
+    @objc func ask() { app.js("askComposer"); if meeting.running { return meeting.focus() }; app.clickTalk = true; app.start(); if !app.engine.isRunning { app.clickTalk = false } }   // the same box as the shortcut, like its mic button
     @objc func pause() { Prefs.set("paused", !Prefs.bool("paused")); if Prefs.bool("paused") { meeting.stop(paused: true); app.close(clear: false); agentsUI.stopAll() }; app.keepReady(after: 0); paint(); settings.push() }
     @objc func openSettings() { settings.open() }
     @objc func dictationHistory() { settings.open(tab: "dictation") }
@@ -11572,7 +11713,7 @@ InstallEventHandler(GetApplicationEventTarget(), { _, ev, _ in
     var hk = EventHotKeyID()
     GetEventParameter(ev, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
     let speechPressedAt = ProcessInfo.processInfo.systemUptime
-    DispatchQueue.main.async { app.speechPressedAt = pressed ? speechPressedAt : nil; defer { app.speechPressedAt = nil }; if hk.id == 2 { if pressed { app.escape() } } else if hk.id == 3 || hk.id == 4 { if pressed { app.defaultAction() } } else if hk.id == 5 { if pressed { app.moveToAgent() } } else if hk.id == 6 { app.dictateShortcut(pressed) } else if hk.id == 7 { if pressed { app.pasteLastDictation() } } else { app.shortcut(pressed) } }
+    DispatchQueue.main.async { app.speechPressedAt = pressed ? speechPressedAt : nil; defer { app.speechPressedAt = nil }; if hk.id == 2 { if pressed { app.escape() } } else if hk.id == 3 || hk.id == 4 { if pressed { app.defaultAction() } } else if hk.id == 5 { if pressed { app.moveToAgent() } } else if hk.id == 6 { app.dictateShortcut(pressed) } else if hk.id == 7 { if pressed { app.pasteLastDictation() } } else if hk.id == 8 { if pressed { bar.editCopy() } } else { app.shortcut(pressed) } }
     return noErr
 }, 2, &specs, nil, nil)
 var ref: EventHotKeyRef?
@@ -11663,6 +11804,9 @@ func registerPasteHotkey() {
 registerPasteHotkey()
 let settings = SettingsWindow()
 let bar = MenuBar()
+var copyEditHotkey: EventHotKeyRef?
+RegisterEventHotKey(UInt32(kVK_ANSI_E), UInt32(controlKey | optionKey | cmdKey),
+                    EventHotKeyID(signature: 0x41545443, id: 8), GetApplicationEventTarget(), 0, &copyEditHotkey)
 let delegate = Delegate()
 NSApplication.shared.delegate = delegate
 if !hotkeyRegistered || !dictateHotkeyRegistered { DispatchQueue.main.async { settings.open() } }   // another app owns a saved shortcut: show the warning, not a silent dead key

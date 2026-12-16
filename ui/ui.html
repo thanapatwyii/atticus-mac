@@ -374,6 +374,10 @@
     background: rgba(var(--white-rgb),.08); box-shadow: inset 0 0 0 .5px rgba(var(--white-rgb),.14); transition: background var(--t-base), box-shadow var(--t-base), opacity var(--t-base) var(--ease), transform var(--t-slow) var(--ease); }
   #ask::placeholder { color: var(--fg2); }
   #ask:focus { background: rgba(var(--white-rgb),.12); box-shadow: inset 0 0 0 .5px rgba(var(--white-rgb),.22), 0 0 0 3px rgba(var(--blue-rgb),.35); }
+  #editcopy, #previewcopy { flex: none; min-height: 30px; padding: 0 8px; border: 0; border-radius: 12px; cursor: pointer; background: rgba(var(--white-rgb),.10); color: var(--fg2); font: inherit; }
+  #editcopy:hover, #previewcopy:hover { background: rgba(var(--white-rgb),.20); }
+  #editcopy[aria-pressed="true"] { color: rgb(var(--white-rgb)); background: rgba(var(--blue-rgb),.50); }
+  #previewcopy[hidden], #comp.pick #editcopy, #comp.pick #previewcopy, #comp.editing #model, #comp.editing #mic { display: none; }
   #point, #mic { flex: none; width: 34px; height: 34px; border-radius: 50%; border: 0; padding: 0; display: grid; place-items: center; cursor: pointer;
     background: radial-gradient(120% 120% at 30% 15%, rgba(var(--white-rgb),.26), rgba(var(--white-rgb),.07) 60%);
     box-shadow: inset 0 0 0 .5px rgba(var(--white-rgb),.3), 0 2px 6px rgba(var(--black-rgb),.22); transition: transform var(--t-slow) var(--spring), background var(--t-base), opacity var(--t-base) var(--ease); }
@@ -483,6 +487,8 @@
   <div id="pointbar" role="group" aria-label="Point at your screen"><span class="chip"><img alt="What you marked" hidden><i></i><span>Marked</span><button class="rm" title="Remove mark" aria-label="Remove mark"><svg viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8"/></svg></button></span>
     <span class="hint" aria-live="polite"></span><span class="keys"><button class="go gotit">Got it</button></span></div>
   <div id="comp" inert><input id="ask" placeholder="Ask Atticus…" autocomplete="off" spellcheck="false" aria-label="Ask Atticus">
+    <button id="editcopy" type="button" aria-pressed="false" title="Edit linked project copy">Edit</button>
+    <button id="previewcopy" type="button" hidden>Preview</button>
     <div id="models" role="menu" aria-label="Model"></div><button id="model" title="Model" aria-label="Model" hidden></button>
     <button id="point" title="Point at your screen" aria-label="Point at your screen" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M9 8l11 4.5-4.6 1.9L13.5 19z"/><path d="M5.1 11.9A5.5 5.5 0 0 1 12.9 4.1"/></svg></button>
     <button id="mic" title="Talk instead" aria-label="Talk instead"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg></button></div>
@@ -713,6 +719,22 @@
   document.addEventListener('focusout', e => { fit(false); if (editor(e.target) && !editor(e.relatedTarget)) post({ focus: false }); });
   window.addEventListener('focus',()=>fit(false));window.addEventListener('blur',()=>fit(false));
   document.addEventListener('compositionstart',()=>{defaultComposing=true;fit(false);});document.addEventListener('compositionend',()=>{defaultComposing=false;fit(false);});
+  const editMode = (enabled, focus = true) => {
+    $('comp').classList.toggle('editing', enabled);
+    $('editcopy').setAttribute('aria-pressed', enabled);
+    $('previewcopy').hidden = !enabled;
+    $('ask').placeholder = enabled ? 'Change “old label” to “new label”' : 'Ask Atticus…';
+    $('ask').setAttribute('aria-label', enabled ? 'Edit linked project copy' : 'Ask Atticus');
+    if (focus) comp(true, true);
+    fit(false);
+  };
+  const submitEdit = mode => {
+    const text = $('ask').value.trim();
+    if (text) post({copyEdit: {mode, text}});
+    else $('ask').focus();
+  };
+  $('editcopy').onclick = () => { drop(); editMode(!$('comp').classList.contains('editing')); };
+  $('previewcopy').onclick = () => submitEdit('preview');
   $('ask').onkeydown = e => {
     if (imeKey(e)) return;
     if (!e.target.value && e.key === 'ArrowDown') { const c = $('thread').querySelector('.pk:not(.gone) .c'); if (c) { e.preventDefault(); c.focus(); } }   // into a choices card
@@ -723,6 +745,7 @@
       const q = part('q'); if (q && !q.classList.contains('empty')) { e.preventDefault(); e.target.value = q.textContent; }
     }
     if (e.key !== 'Enter') return;
+    if ($('comp').classList.contains('editing')) { e.preventDefault(); submitEdit('apply'); return; }
     if(working&&!$('thread').querySelector('.pk:not(.gone),.ok.retry:not(.gone)')){e.preventDefault();status('Finish or stop the current answer first');return;}
     const t = $('ask').value.trim();
     if (t && !window.ui.respond(t)) post({ send: t });
@@ -1178,7 +1201,7 @@
     finished() { if (working) { working = false; setState('breathing'); status('Done'); } clockStop(); miniFinish(false); unstream(); if (!(drawingThisTurn && autoMinimize)) unfoldToEnd(); this.upgradeKeepOffer(); },
     dictate(on) { dictateMode(on); },   // the last dictation's wave must not show on the next; its empty turn never reaches the box
     locked(on) { document.body.classList.toggle('locked', !!on); fit(false); },   // a double tap: hands-free until the next press; the pill makes room for the lock
-    visible(on) { visible = on; if (!on) { clockStop(); miniClear(); } fit(false); },
+    visible(on) { visible = on; if (!on) { clockStop(); miniClear(); if ($('comp').classList.contains('editing')) { $('ask').value = ''; editMode(false, false); } } fit(false); },
     limit(h) {
       const value = h + 'px';
       if ($('card').style.getPropertyValue('--screen-height') === value) return;
@@ -1372,9 +1395,12 @@
       if (on) { $('comp').inert = false; $('ask').focus({ preventScroll: true }); }
       else if (!$('comp').classList.contains('open')) { $('comp').inert = true; $('ask').blur(); }
     },
+    askComposer() { if ($('comp').classList.contains('editing')) { $('ask').value = ''; editMode(false, false); } },
+    editComposer() { drop(); editMode(true); },
+    editAccepted() { $('ask').value = ''; editMode(false, false); },
     draft(t) { $('ask').value = t; comp(true, true); },
     tap([x, y]) {   // a click on the box, not a drag: on the answer = copy it, anywhere else = type
-      const el = document.elementFromPoint(x, y), b = el?.closest('a[href], .ok button, .ok, .pk button, .pk, .rewrite button, .picks button, .rewrite-note button, .upgrade button, .mini-view, .mem-i, .mem-h, .mem, .shot, .graph:not(.pending), #pointbar button, #updated button, .redo, .replay, #fold, #agents-pill, .dn button, .tip .support');
+      const el = document.elementFromPoint(x, y), b = el?.closest('a[href], .ok button, .ok, .pk button, .pk, .rewrite button, .picks button, .rewrite-note button, .upgrade button, .mini-view, .mem-i, .mem-h, .mem, .shot, .graph:not(.pending), #pointbar button, #editcopy, #previewcopy, #updated button, .redo, .replay, #fold, #agents-pill, .dn button, .tip .support');
       if (el?.closest('#x')) return post({ close: true });   // the drawn ×, hover-grown, reaches past native's × corner
       const field = el?.closest('.ok input, .ok textarea, .pk input, .pk textarea');   // "Something else…": a text field in a card takes the cursor
       if (field) return field.focus();
